@@ -112,12 +112,14 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
         cx = (cx - width / 2) / width * 2
         cy = (cy - height / 2) / height * 2
         
-        cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, 
+        cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX,
                               cx=cx, cy=cy,
                               image=image,
-                              image_path=image_path, 
-                              image_name=image_name, 
-                              width=width, 
+                              image_path=image_path,
+                              image_name=image_name,
+                              depth=None,
+                              mask=None,
+                              width=width,
                               height=height)
         cam_infos.append(cam_info)
     sys.stdout.write('\n')
@@ -129,24 +131,40 @@ def fetchPly(path):
     positions = np.vstack([vertices['x'], vertices['y'], vertices['z']]).T
     colors = np.vstack([vertices['red'], vertices['green'], vertices['blue']]).T / 255.0
     normals = np.vstack([vertices['nx'], vertices['ny'], vertices['nz']]).T
-    return BasicPointCloud(points=positions, colors=colors, normals=normals)
+    ids = None
+    if 'point_ids' in vertices:
+        ids = np.asarray(vertices['point_ids'])
+    elif 'point_id' in vertices:
+        ids = np.asarray(vertices['point_id'])
+    return BasicPointCloud(points=positions, colors=colors, normals=normals, point_ids=ids)
 
-def storePly(path, xyz, rgb):
-    # Define the dtype for the structured array
-    dtype = [('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
-            ('nx', 'f4'), ('ny', 'f4'), ('nz', 'f4'),
-            ('red', 'u1'), ('green', 'u1'), ('blue', 'u1')]
-    
-    normals = np.zeros_like(xyz)
+def storePly(path, xyz, rgb, ids=None):
+    dtype = [
+        ('x','f4'),('y','f4'),('z','f4'),
+        ('nx','f4'),('ny','f4'),('nz','f4'),
+        ('red','u1'),('green','u1'),('blue','u1')
+    ]
+    if ids is not None:
+        dtype.append(('point_ids','i4'))
 
     elements = np.empty(xyz.shape[0], dtype=dtype)
-    attributes = np.concatenate((xyz, normals, rgb), axis=1)
-    elements[:] = list(map(tuple, attributes))
 
-    # Create the PlyData object and write to file
-    vertex_element = PlyElement.describe(elements, 'vertex')
-    ply_data = PlyData([vertex_element])
-    ply_data.write(path)
+    elements['x'] = xyz[:,0].astype(np.float32)
+    elements['y'] = xyz[:,1].astype(np.float32)
+    elements['z'] = xyz[:,2].astype(np.float32)
+
+    elements['nx'] = 0
+    elements['ny'] = 0
+    elements['nz'] = 0
+
+    elements['red']   = rgb[:,0].astype(np.uint8)
+    elements['green'] = rgb[:,1].astype(np.uint8)
+    elements['blue']  = rgb[:,2].astype(np.uint8)
+
+    if ids is not None:
+        elements['point_ids'] = ids.astype(np.int64)
+
+    PlyData([PlyElement.describe(elements, 'vertex')]).write(path)
 
 def readColmapSceneInfo(path, images, eval, llffhold=8):
     try:
@@ -154,7 +172,7 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
         cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.bin")
         cam_extrinsics = read_extrinsics_binary(cameras_extrinsic_file)
         cam_intrinsics = read_intrinsics_binary(cameras_intrinsic_file)
-    except Exception:
+    except:
         cameras_extrinsic_file = os.path.join(path, "sparse/0", "images.txt")
         cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.txt")
         cam_extrinsics = read_extrinsics_text(cameras_extrinsic_file)
@@ -179,13 +197,21 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
     if not os.path.exists(ply_path):
         print("Converting point3d.bin to .ply, will happen only the first time you open the scene.")
         try:
-            xyz, rgb, _ = read_points3D_binary(bin_path)
-        except Exception:
-            xyz, rgb, _ = read_points3D_text(txt_path)
-        storePly(ply_path, xyz, rgb)
+            xyz, rgb, _ ,ids = read_points3D_binary(bin_path)
+        except:
+            xyz, rgb, _,ids = read_points3D_text(txt_path)
+        storePly(ply_path, xyz, rgb, ids)
     try:
         pcd = fetchPly(ply_path)
-    except Exception:
+        if getattr(pcd, "point_ids", None) is None:
+            print("[WARN] points3D.ply has no point_ids, rebuilding from txt/bin")
+            try:
+                xyz, rgb, _, ids = read_points3D_binary(bin_path)
+            except:
+                xyz, rgb, _, ids = read_points3D_text(txt_path)
+            storePly(ply_path, xyz, rgb, ids)
+            pcd = fetchPly(ply_path)
+    except:
         pcd = None
 
     scene_info = SceneInfo(point_cloud=pcd,
@@ -232,8 +258,12 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             FovY = fovy 
             FovX = fovx
 
-            cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
-                            image_path=image_path, image_name=image_name, width=image.size[0], height=image.size[1]))
+            cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX,
+                            cx=0.0, cy=0.0,
+                            image=image,
+                            image_path=image_path, image_name=image_name,
+                            depth=None, mask=None,
+                            width=image.size[0], height=image.size[1]))
             
     return cam_infos
 
@@ -260,10 +290,10 @@ def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):
         shs = np.random.random((num_pts, 3)) / 255.0
         pcd = BasicPointCloud(points=xyz, colors=SH2RGB(shs), normals=np.zeros((num_pts, 3)))
 
-        storePly(ply_path, xyz, SH2RGB(shs) * 255)
+        storePly(ply_path, xyz, SH2RGB(shs) * 255, ids=None)
     try:
         pcd = fetchPly(ply_path)
-    except Exception:
+    except:
         pcd = None
 
     scene_info = SceneInfo(point_cloud=pcd,
@@ -314,8 +344,12 @@ def readMultiScale(path, white_background,split, only_highres=False):
         FovY = fovy 
         FovX = fovx
 
-        cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
-                        image_path=image_path, image_name=image_name, width=image.size[0], height=image.size[1]))
+        cam_infos.append(CameraInfo(uid=idx, R=R, T=T, FovY=FovY, FovX=FovX,
+                        cx=0.0, cy=0.0,
+                        image=image,
+                        image_path=image_path, image_name=image_name,
+                        depth=None, mask=None,
+                        width=image.size[0], height=image.size[1]))
     return cam_infos
 
 
@@ -344,10 +378,10 @@ def readMultiScaleNerfSyntheticInfo(path, white_background, eval, load_allres=Fa
         shs = np.random.random((num_pts, 3)) / 255.0
         pcd = BasicPointCloud(points=xyz, colors=SH2RGB(shs), normals=np.zeros((num_pts, 3)))
 
-        storePly(ply_path, xyz, SH2RGB(shs) * 255)
+        storePly(ply_path, xyz, SH2RGB(shs) * 255, ids=None)
     try:
         pcd = fetchPly(ply_path)
-    except Exception:
+    except:
         pcd = None
 
     scene_info = SceneInfo(point_cloud=pcd,
@@ -375,7 +409,7 @@ def readSatelliteInfo(path, white_background, eval, extension=".png"):
     txt_path = os.path.join(path, "points3D.txt")
     print("Converting point3D.txt to .ply, will happen only the first time you open the scene.")
     try:
-        xyz, rgb, _ = read_points3D_text(txt_path)
+        xyz, rgb, _ ,ids = read_points3D_text(txt_path)
         if R is not None and T is not None:
             print("Normalizing point cloud")
             xyz = np.matmul(xyz, R.T) - T
@@ -461,7 +495,7 @@ def readSatelliteInfo(path, white_background, eval, extension=".png"):
             print("No rotation matrix found, skipping normalization")
             nerf_normalization = {"translate": np.array([0.0, 0.0, 0.0]), "radius": 128.0}
         print(f"Nerf Normalization: {nerf_normalization}")
-        storePly(ply_path, xyz, rgb)
+        storePly(ply_path, xyz, rgb, ids)
     except Exception as e:
         print(f"Error converting point3D.txt to .ply: {e}")
 
@@ -474,14 +508,14 @@ def readSatelliteInfo(path, white_background, eval, extension=".png"):
         xyz = np.random.random((num_pts, 3)) * 2.6 - 1.3
         shs = np.random.random((num_pts, 3)) / 255.0
         pcd = BasicPointCloud(points=xyz, colors=SH2RGB(shs), normals=np.zeros((num_pts, 3)))
-
-        storePly(ply_path, xyz, SH2RGB(shs) * 255)
+        ids = np.arange(xyz.shape[0], dtype=np.int64)
+        storePly(ply_path, xyz, SH2RGB(shs) * 255, ids)
     try:
         print("Loading point cloud from", ply_path)
         pcd = fetchPly(ply_path)
         # print number of points
         print(f"Number of points in the point cloud: {len(pcd.points)}")
-    except Exception:
+    except:
         pcd = None
 
     scene_info = SceneInfo(point_cloud=pcd,

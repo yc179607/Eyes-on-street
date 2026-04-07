@@ -65,7 +65,9 @@ class ParamGroup:
         
         # Add argument based on type
         if value_type == bool:
-            group.add_argument(*arg_names, default=final_default, action="store_true")
+            group.add_argument(*arg_names, dest=clean_name, default=final_default, action="store_true")
+            if default_value is True:
+                group.add_argument(f"--no_{clean_name}", dest=clean_name, action="store_false")
         else:
             group.add_argument(*arg_names, default=final_default, type=value_type)
     
@@ -212,14 +214,116 @@ class OptimizationParams(ParamGroup):
         
         # Post-training
         self.post_training_iterations: int = 500
-        
+
+        # Stage 2: Qwen-guided bad-render region weighting (default off)
+        self.stage2_enabled: bool = False
+        self.stage2_start_iter: int = 0
+        self.stage2_end_iter: int = self.DEFAULT_ITERATIONS
+        self.stage2_region_weight: float = 20.0
+        self.stage2_background_weight: float = 1.0
+        self.stage2_debug_interval: int = 500
+        self.stage2_debug_dump: bool = False
+
+        # Stage 2 Qwen analysis
+        self.stage2_qwen_model_path: str = ""
+        self.stage2_qwen_detection_iter: int = 0
+        self.stage2_qwen_detection_interval: int = 8
+        self.stage2_save_qwen_visualization: bool = False
+        self.stage2_fallback_to_diff_mask: bool = True
+        self.stage2_pure_mode: bool = False
+        self.stage2_qwen_max_bbox_area_ratio: float = 0.125
+        self.stage2_fallback_patch_area_ratio: float = 0.0625
+
+        # Road Preserve baseline (default off)
+        self.road_preserve_enabled: bool = False
+        self.road_prior_path: str = ""
+        self.road_prior_extract_enabled: bool = False
+        self.road_prior_num_views: int = 4
+        self.road_prior_render_size: int = 1024
+        self.road_prior_topdown_fov_deg: float = 55.0
+        self.road_prior_topdown_height_scale: float = 1.15
+        self.road_prior_topdown_eye_center_ratio: float = 1.0
+        self.road_prior_tile_overlap_ratio: float = 0.20
+        self.road_prior_multiview_min_support: int = 2
+        self.road_preserve_lane_only: bool = True
+        self.road_prior_height_quantile: float = 0.38
+        self.road_prior_opacity_min: float = 0.15
+        self.road_prior_color_saturation_max: float = 0.22
+        self.road_prior_brightness_min: float = 0.08
+        self.road_prior_brightness_max: float = 0.78
+        self.road_prior_min_points: int = 4096
+        self.road_prior_mask_dilation: int = 6
+        self.road_global_freeze_full_road: bool = False
+        self.road_global_mask_dilation: int = 10
+        self.road_local_refine_enabled: bool = False
+        self.road_local_num_anchors: int = 4
+        self.road_local_num_cams_per_anchor: int = 3
+        self.road_local_render_size: int = 1024
+        self.road_local_fov_deg: float = 60.0
+        self.road_local_mask_dilation: int = 10
+        self.road_local_freeze_full_road: bool = False
+        self.road_masked_edit_enabled: bool = False
+        self.road_masked_edit_protect_lane_markings: bool = False
+        self.road_follow_cameras_enabled: bool = False
+        self.road_follow_num_waypoints: int = 12
+        self.road_follow_mode: str = "multiview"
+        self.road_follow_camera_height: float = 3.0
+        self.road_follow_tilt_deg: float = 12.0
+        self.road_follow_episode_heights: str = ""
+        self.road_follow_lookahead: float = 6.0
+        self.road_follow_lateral_offset: float = 0.75
+        self.road_follow_outer_margin: float = -1.0
+        self.road_follow_mask_height_offset: float = 20.0
+        self.road_follow_line_length: float = 36.0
+        self.road_follow_sample_spacing: float = 4.5
+        self.road_follow_use_qwen_direction: bool = False
+        self.road_follow_force_axis: str = ""
+        self.road_follow_smoothing: int = 2
+        self.road_follow_num_focus_centers: int = 4
+        self.road_follow_arc_span_deg: float = 72.0
+        self.road_follow_cluster_radius_scale: float = 0.55
+        self.road_follow_cluster_radius_min: float = 12.0
+        self.road_follow_cluster_radius_max: float = 26.0
+        self.road_follow_cluster_height_low: float = 20.0
+        self.road_follow_cluster_height_high_min: float = 26.0
+        self.road_follow_cluster_height_high_max: float = 28.0
+        self.road_follow_cluster_height_floor: float = 15.0
+        self.road_follow_outer_safe_margin: float = 8.0
+        self.road_follow_min_clearance: float = 6.0
+        self.road_follow_los_clearance: float = 3.0
+        self.road_follow_height_offsets: str = "35,30,25"
+        self.road_follow_local_orbit_margin: float = 10.0
+        self.road_local_use_flow_edit: bool = False
+        self.road_local_flow_edit_source_prompt: str = ""
+        self.road_local_flow_edit_target_prompt: str = ""
+        self.road_local_use_moge: bool = False
+        self.road_local_train_enabled: bool = False
+        self.road_local_train_ratio: float = 0.15
+        self.road_prior_use_qwen_gdino_sam: bool = False
+        self.road_prior_use_gdino_sam: bool = False
+        self.road_prior_use_qwen_boxes_only: bool = False
+        self.road_prior_qwen_model_path: str = ""
+        self.road_prior_qwen_box_description: str = ""
+        self.road_prior_manual_road_prompt: str = ""
+        self.road_prior_manual_lane_prompt: str = ""
+        self.road_prior_grounding_dino_config: str = ""
+        self.road_prior_grounding_dino_checkpoint: str = ""
+        self.road_prior_grounding_dino_box_threshold: float = 0.22
+        self.road_prior_grounding_dino_text_threshold: float = 0.20
+        self.road_prior_sam2_config: str = ""
+        self.road_prior_sam2_checkpoint: str = ""
+        self.road_prior_sam2_clip_to_box: bool = False
+        self.road_prior_force_sam_masks_only: bool = False
+
         super().__init__(parser, "Optimization Parameters")
     
     def _init_idu_params(self):
         """Initialize IDU-specific parameters."""
         # Basic IDU settings
         self.idu_no_curriculum: bool = False
+        self.idu_curriculum_mode: str = "adaptive"
         self.idu_episode_iterations: int = 10000
+        self.idu_episode_iteration_schedule: str = ""
         self.idu_densify_until_iter: int = 7500
         self.idu_opacity_reset_interval: int = 5000
         self.idu_opacity_cooling_iterations: int = 1000
@@ -241,12 +345,29 @@ class OptimizationParams(ParamGroup):
                 radius_list=[300., 275., 275., 250., 250.],
                 fov=60.0
             ),
+            "jax_v1_stage2_custom": IDUParams(
+                elevation_list=[75., 65., 55., 45., 25.],
+                radius_list=[300., 275., 275., 250., 200.],
+                fov=60.0
+            ),
             "nyc_v1": IDUParams(
                 elevation_list=[85., 75., 65., 55., 45., 25.],
                 radius_list=[600., 600., 600., 600., 600.],
                 fov=20.0
             )
         }
+        self.idu_fov_fallback: float = 60.0
+        self.idu_adaptive_num_episodes: int = 5
+        self.idu_adaptive_direction: str = "low_to_high"
+        self.idu_adaptive_start_radius_cap: float = -1.0
+        self.idu_adaptive_start_elevation_target: float = -1.0
+        self.idu_adaptive_elevation_max: float = -1.0
+        self.idu_adaptive_orbit_xy_radius_ratio: float = -1.0
+        self.idu_adaptive_orbit_xy_diameter_ratio_cap: float = -1.0
+        self.idu_adaptive_height_scene_z_offset_min: float = -1.0
+        self.idu_adaptive_height_scene_z_offset_max: float = -1.0
+        self.idu_force_target_z_zero: bool = False
+        self.idu_force_origin_target_grid: bool = False
         
         # IDU rendering
         self.idu_position_lr_max_steps: int = self.idu_episode_iterations
@@ -256,6 +377,12 @@ class OptimizationParams(ParamGroup):
         self.idu_grid_width: int = 256
         self.idu_grid_height: int = 256
         self.idu_grid_size: int = 2
+        self.idu_adaptive_target_grid: bool = False
+        self.idu_adaptive_target_scale_min: float = 0.55
+        self.idu_adaptive_target_scale_max: float = 1.00
+        self.idu_adaptive_orbit_diversity: bool = False
+        self.idu_adaptive_min_azimuth_span: float = 220.0
+        self.idu_adaptive_max_theta_jitter_deg: float = 12.0
     
     def _init_ddim_params(self):
         """Initialize DDIM inversion parameters."""

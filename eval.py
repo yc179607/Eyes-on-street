@@ -26,6 +26,7 @@ import os
 import cv2
 import numpy as np
 import torch
+import random
 import torchvision.transforms as transforms
 from PIL import Image
 from tqdm import tqdm
@@ -38,10 +39,50 @@ import warnings
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from cmmd_pytorch.main import compute_cmmd
+
+# Compatibility shim for imgaug on NumPy 2.x.
+if not hasattr(np, "sctypes"):
+    np.sctypes = {
+        "int": [np.int8, np.int16, np.int32, np.int64],
+        "uint": [np.uint8, np.uint16, np.uint32, np.uint64],
+        "float": [np.float16, np.float32, np.float64],
+        "complex": [np.complex64, np.complex128],
+        "others": [np.bool_, np.object_, np.str_, np.bytes_],
+    }
+    for optional_name, group in (
+        ("float128", "float"),
+        ("complex256", "complex"),
+    ):
+        optional_dtype = getattr(np, optional_name, None)
+        if optional_dtype is not None:
+            np.sctypes[group].append(optional_dtype)
+
 import pyiqa
+from pyiqa.archs.ssim_arch import preprocess_rgb, ssim as compute_ssim_map
+
+from utils.roi_eval import (
+    load_roi_xyz,
+    load_scene_roi_configs,
+    overlay_roi_mask,
+    project_sampled_roi_masks,
+)
 
 # Suppress warnings
 warnings.filterwarnings("ignore")
+
+GLOBAL_SCORE_METRICS = {
+    "psnr": True,
+    "ssim": True,
+    "lpips": False,
+    "clip_fid": False,
+    "cmmd": False,
+}
+
+ROI_SCORE_METRICS = {
+    "roi_psnr": True,
+    "roi_ssim": True,
+    "roi_lpips": False,
+}
 
 def patchify(image, patch_size, stride=None, min_patches=None):
     """Split an image into overlapping patches of the specified size.
@@ -275,6 +316,74 @@ def preprocess_image_for_iqa(img_bgr, target_size=None):
     img_tensor = transform(img_pil).unsqueeze(0)  # Add batch dimension
     return img_tensor
 
+
+def center_crop_mask(mask, target_shape):
+    target_h, target_w = target_shape
+    if mask.shape == (target_h, target_w):
+        return mask.astype(bool)
+
+    top = max((mask.shape[0] - target_h) // 2, 0)
+    left = max((mask.shape[1] - target_w) // 2, 0)
+    cropped = mask[top:top + target_h, left:left + target_w]
+    if cropped.shape != (target_h, target_w):
+        cropped = cv2.resize(
+            mask.astype(np.uint8),
+            (target_w, target_h),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    return cropped.astype(bool)
+
+
+def resize_mask(mask, target_shape):
+    target_h, target_w = target_shape
+    if mask.shape == (target_h, target_w):
+        return mask.astype(bool)
+    resized = cv2.resize(mask.astype(np.uint8), (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+    return resized.astype(bool)
+
+
+def masked_psnr(img1_tensor, img2_tensor, roi_mask):
+    roi_mask_tensor = torch.from_numpy(roi_mask.astype(bool)).to(img1_tensor.device)
+    if int(roi_mask_tensor.sum().item()) == 0:
+        return None
+
+    diff = (img1_tensor - img2_tensor) ** 2
+    channel_mask = roi_mask_tensor[None, None].expand_as(diff)
+    mse = diff[channel_mask].mean()
+    if not torch.isfinite(mse):
+        return None
+    if float(mse.item()) <= 1e-12:
+        return 100.0
+    return float((-10.0 * torch.log10(mse)).item())
+
+
+def save_roi_debug_samples(debug_dir, scene_name, method_name, candidates, max_count):
+    if debug_dir is None or max_count <= 0 or not candidates:
+        return
+
+    debug_dir = Path(debug_dir) / scene_name / method_name
+    debug_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = random.Random(0)
+    sample_count = min(len(candidates), max_count)
+    if len(candidates) <= sample_count:
+        chosen = candidates
+    else:
+        chosen = [candidates[idx] for idx in sorted(rng.sample(range(len(candidates)), sample_count))]
+
+    for frame_idx, gt_img, method_img, roi_mask in chosen:
+        gt_rgb = cv2.cvtColor(gt_img, cv2.COLOR_BGR2RGB)
+        method_rgb = cv2.cvtColor(method_img, cv2.COLOR_BGR2RGB)
+        gt_overlay = overlay_roi_mask(gt_rgb, roi_mask)
+        method_overlay = overlay_roi_mask(method_rgb, roi_mask)
+        mask_u8 = roi_mask.astype(np.uint8) * 255
+
+        cv2.imwrite(str(debug_dir / f"frame_{frame_idx:05d}_gt.png"), gt_img)
+        cv2.imwrite(str(debug_dir / f"frame_{frame_idx:05d}_render.png"), method_img)
+        cv2.imwrite(str(debug_dir / f"frame_{frame_idx:05d}_mask.png"), mask_u8)
+        cv2.imwrite(str(debug_dir / f"frame_{frame_idx:05d}_gt_overlay.png"), cv2.cvtColor(gt_overlay, cv2.COLOR_RGB2BGR))
+        cv2.imwrite(str(debug_dir / f"frame_{frame_idx:05d}_render_overlay.png"), cv2.cvtColor(method_overlay, cv2.COLOR_RGB2BGR))
+
 class IntegratedIQACalculator:
     def __init__(self, device='cuda' if torch.cuda.is_available() else 'cpu'):
         self.device = device
@@ -301,17 +410,29 @@ class IntegratedIQACalculator:
         except Exception as e:
             print(f"✗ Failed to load LPIPS: {e}")
 
+        self.roi_lpips_metric = None
+        try:
+            self.roi_lpips_metric = pyiqa.create_metric('lpips', spatial=True, device=device)
+            print("✓ Spatial LPIPS metric loaded")
+        except Exception as e:
+            print(f"✗ Failed to load spatial LPIPS: {e}")
+
+        self.ssim_data_range = 255.0
+        self.ssim_downsample = False
+        self.ssim_test_y_channel = True
+        self.ssim_color_space = "yiq"
+
+    def get_image_pair_tensors(self, img1, img2):
+        if img1.shape != img2.shape:
+            img2 = cv2.resize(img2, (img1.shape[1], img1.shape[0]))
+        img1_tensor = preprocess_image_for_iqa(img1).to(self.device)
+        img2_tensor = preprocess_image_for_iqa(img2).to(self.device)
+        return img1_tensor, img2_tensor
+
     def calculate_reference_metrics(self, img1, img2):
         """Calculate reference-based metrics (PSNR, SSIM, LPIPS)."""
         results = {}
-
-        # Ensure images have the same size
-        if img1.shape != img2.shape:
-            img2 = cv2.resize(img2, (img1.shape[1], img1.shape[0]))
-
-        # Convert to tensors
-        img1_tensor = preprocess_image_for_iqa(img1).to(self.device)
-        img2_tensor = preprocess_image_for_iqa(img2).to(self.device)
+        img1_tensor, img2_tensor = self.get_image_pair_tensors(img1, img2)
 
         # Calculate reference-based metrics
         for metric_name in ['psnr', 'ssim', 'lpips']:
@@ -325,6 +446,69 @@ class IntegratedIQACalculator:
                     results[metric_name] = None
             else:
                 results[metric_name] = None
+
+        return results
+
+    def calculate_roi_metrics(self, img1, img2, roi_mask):
+        """Calculate ROI metrics using only mask-supported pixels."""
+        if img1.shape != img2.shape:
+            img2 = cv2.resize(img2, (img1.shape[1], img1.shape[0]))
+        roi_mask = resize_mask(roi_mask, img1.shape[:2])
+        if int(roi_mask.sum()) == 0:
+            return {
+                "roi_psnr": None,
+                "roi_ssim": None,
+                "roi_lpips": None,
+            }
+
+        img1_tensor, img2_tensor = self.get_image_pair_tensors(img1, img2)
+        results = {
+            "roi_psnr": masked_psnr(img1_tensor, img2_tensor, roi_mask),
+            "roi_ssim": None,
+            "roi_lpips": None,
+        }
+
+        try:
+            ssim_img1 = preprocess_rgb(
+                img1_tensor,
+                self.ssim_test_y_channel,
+                self.ssim_data_range,
+                self.ssim_color_space,
+            ).to(torch.float64)
+            ssim_img2 = preprocess_rgb(
+                img2_tensor,
+                self.ssim_test_y_channel,
+                self.ssim_data_range,
+                self.ssim_color_space,
+            ).to(torch.float64)
+            ssim_map = compute_ssim_map(
+                ssim_img1,
+                ssim_img2,
+                data_range=self.ssim_data_range,
+                downsample=self.ssim_downsample,
+                get_ssim_map=True,
+            )
+            valid_mask = center_crop_mask(roi_mask, ssim_map.shape[-2:])
+            if int(valid_mask.sum()) > 0:
+                mask_tensor = torch.from_numpy(valid_mask).to(ssim_map.device)
+                results["roi_ssim"] = float(ssim_map[0, 0][mask_tensor].mean().item())
+        except Exception as e:
+            print(f"Error calculating ROI SSIM: {e}")
+
+        if self.roi_lpips_metric is not None:
+            try:
+                lpips_map = self.roi_lpips_metric(img1_tensor, img2_tensor)
+                if torch.is_tensor(lpips_map):
+                    if lpips_map.ndim == 4:
+                        lpips_map = lpips_map[0, 0]
+                    elif lpips_map.ndim == 3:
+                        lpips_map = lpips_map[0]
+                    valid_mask = resize_mask(roi_mask, tuple(lpips_map.shape[-2:]))
+                    if int(valid_mask.sum()) > 0:
+                        mask_tensor = torch.from_numpy(valid_mask).to(lpips_map.device)
+                        results["roi_lpips"] = float(lpips_map[mask_tensor].mean().item())
+            except Exception as e:
+                print(f"Error calculating ROI LPIPS: {e}")
 
         return results
 
@@ -365,11 +549,25 @@ def calculate_clip_fid_cmmd(gt_dir, test_dir, use_patchify=True, max_workers=Non
 
     return clip_fid_score, cmmd_score
 
-def evaluate_scene_method_integrated(gt_images, method_frames, iqa_calc, scene_name="", method_name=""):
+def evaluate_scene_method_integrated(
+    gt_images,
+    method_frames,
+    iqa_calc,
+    scene_name="",
+    method_name="",
+    roi_masks=None,
+    roi_min_pixels=2048,
+    roi_debug_dir=None,
+    roi_visualize_count=0,
+):
     """Evaluate IQA metrics between GT images and method frames."""
     all_metrics = {'psnr': [], 'ssim': [], 'lpips': []}
+    roi_all_metrics = {'roi_psnr': [], 'roi_ssim': [], 'roi_lpips': []}
 
     min_frames = min(len(gt_images), len(method_frames))
+    roi_valid_frames = 0
+    roi_coverages = []
+    roi_debug_candidates = []
 
     for i in tqdm(range(min_frames), desc=f"Computing IQA metrics for {method_name}"):
         # Load GT image
@@ -393,6 +591,20 @@ def evaluate_scene_method_integrated(gt_images, method_frames, iqa_calc, scene_n
             if value is not None:
                 all_metrics[metric_name].append(value)
 
+        if roi_masks is not None and i < len(roi_masks):
+            roi_mask = resize_mask(roi_masks[i], gt_img.shape[:2])
+            min_roi_pixels = max(int(roi_min_pixels), int(0.005 * roi_mask.size))
+            roi_pixels = int(roi_mask.sum())
+            if roi_pixels >= min_roi_pixels:
+                roi_valid_frames += 1
+                roi_coverages.append(float(roi_pixels / float(roi_mask.size)))
+                roi_metrics = iqa_calc.calculate_roi_metrics(gt_img, method_img, roi_mask)
+                for metric_name, value in roi_metrics.items():
+                    if value is not None:
+                        roi_all_metrics[metric_name].append(value)
+                if roi_debug_dir is not None:
+                    roi_debug_candidates.append((i, gt_img.copy(), method_img.copy(), roi_mask.copy()))
+
     # Calculate averages and standard deviations
     results = {}
     for metric_name, values in all_metrics.items():
@@ -403,9 +615,84 @@ def evaluate_scene_method_integrated(gt_images, method_frames, iqa_calc, scene_n
             results[metric_name] = None
             results[f'{metric_name}_std'] = None
 
+    for metric_name, values in roi_all_metrics.items():
+        if values:
+            results[metric_name] = np.mean(values)
+            results[f'{metric_name}_std'] = np.std(values)
+        else:
+            results[metric_name] = None
+            results[f'{metric_name}_std'] = None
+
     results['num_frames'] = min_frames
+    results['roi_valid_frames'] = roi_valid_frames
+    results['roi_coverage_mean'] = float(np.mean(roi_coverages)) if roi_coverages else None
+
+    save_roi_debug_samples(
+        roi_debug_dir,
+        scene_name,
+        method_name,
+        roi_debug_candidates,
+        roi_visualize_count,
+    )
 
     return results
+
+
+def attach_balanced_scores(results):
+    scene_names = sorted({result["scene"] for result in results})
+    for scene_name in scene_names:
+        scene_results = [result for result in results if result["scene"] == scene_name]
+        if len(scene_results) < 2:
+            for result in scene_results:
+                result["global_score"] = None
+                result["roi_score"] = None
+                result["brg_score"] = None
+            continue
+
+        for result in scene_results:
+            result["_global_components"] = []
+            result["_roi_components"] = []
+
+        for metric_name, higher_better in GLOBAL_SCORE_METRICS.items():
+            available = [(idx, result[metric_name]) for idx, result in enumerate(scene_results) if result.get(metric_name) is not None]
+            if len(available) < 2:
+                continue
+            values = np.asarray([value for _, value in available], dtype=np.float64)
+            if np.allclose(values, values[0]):
+                normalized = np.full_like(values, 0.5, dtype=np.float64)
+            else:
+                normalized = (values - values.min()) / (values.max() - values.min())
+                if not higher_better:
+                    normalized = 1.0 - normalized
+            for (idx, _), score in zip(available, normalized.tolist()):
+                scene_results[idx]["_global_components"].append(float(score))
+
+        for metric_name, higher_better in ROI_SCORE_METRICS.items():
+            available = [(idx, result[metric_name]) for idx, result in enumerate(scene_results) if result.get(metric_name) is not None]
+            if len(available) < 2:
+                continue
+            values = np.asarray([value for _, value in available], dtype=np.float64)
+            if np.allclose(values, values[0]):
+                normalized = np.full_like(values, 0.5, dtype=np.float64)
+            else:
+                normalized = (values - values.min()) / (values.max() - values.min())
+                if not higher_better:
+                    normalized = 1.0 - normalized
+            for (idx, _), score in zip(available, normalized.tolist()):
+                scene_results[idx]["_roi_components"].append(float(score))
+
+        for result in scene_results:
+            global_components = result.pop("_global_components", [])
+            roi_components = result.pop("_roi_components", [])
+            result["global_score"] = float(np.mean(global_components)) if global_components else None
+            result["roi_score"] = float(np.mean(roi_components)) if roi_components else None
+
+            if result["global_score"] is not None and result["roi_score"] is not None:
+                global_score = float(result["global_score"])
+                roi_score = float(result["roi_score"])
+                result["brg_score"] = float((2.0 * global_score * roi_score) / (global_score + roi_score + 1e-8))
+            else:
+                result["brg_score"] = None
 
 def main():
     parser = argparse.ArgumentParser(description="Integrated evaluation script for CLIP-FID, CMMD, PSNR, SSIM, LPIPS")
@@ -419,11 +706,23 @@ def main():
     parser.add_argument("--methods", nargs='+', default=['citydreamer', 'gaussiancity', 'ours_stage1', 'ours_stage2', 'difix'], help="List of methods to evaluate")
     parser.add_argument("--batch_size", type=int, default=64, help="Batch size for CMMD")
     parser.add_argument("--device", type=str, default='cuda', help="Device to use for computation (cuda/cpu)")
+    parser.add_argument("--roi_eval", action="store_true", default=False, help="Enable ROI masked evaluation.")
+    parser.add_argument("--roi_config", type=str, default="", help="JSON mapping scene names to ROI prior and camera path.")
+    parser.add_argument("--roi_mask_dilation", type=int, default=8, help="Pixel dilation applied to projected ROI masks.")
+    parser.add_argument("--roi_max_points", type=int, default=25000, help="Max ROI prior points to project per frame.")
+    parser.add_argument("--roi_min_pixels", type=int, default=2048, help="Minimum ROI pixels required to keep a frame.")
+    parser.add_argument("--roi_debug_dir", type=str, default="", help="Optional directory for saving ROI debug overlays.")
+    parser.add_argument("--roi_visualize_count", type=int, default=5, help="How many ROI debug samples to save per scene/method.")
 
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
     temp_dir = Path(args.temp_dir)
+    roi_configs = {}
+    if args.roi_eval:
+        if not args.roi_config:
+            raise ValueError("--roi_eval requires --roi_config")
+        roi_configs = load_scene_roi_configs(args.roi_config)
 
     os.makedirs(temp_dir, exist_ok=True)
     if os.path.exists(temp_dir):
@@ -491,6 +790,25 @@ def main():
 
         # Get GT images for IQA evaluation
         gt_images_for_iqa = extract_uniform_frames(str(gt_combined_dir), int(args.frame_rate))
+        scene_roi_masks = None
+        if args.roi_eval:
+            scene_roi_config = roi_configs.get(scene_name)
+            if scene_roi_config is None:
+                print(f"Warning: no ROI config for {scene_name}; ROI metrics will be skipped")
+            else:
+                roi_xyz = load_roi_xyz(scene_roi_config.roi_prior_path)
+                sampled_camera_indices, scene_roi_masks = project_sampled_roi_masks(
+                    scene_roi_config.camera_path,
+                    roi_xyz,
+                    int(args.frame_rate),
+                    dilation_px=args.roi_mask_dilation,
+                    max_points=args.roi_max_points,
+                )
+                print(
+                    f"Loaded ROI prior for {scene_name}: {scene_roi_config.roi_prior_path} "
+                    f"({roi_xyz.shape[0]} points, {len(scene_roi_masks)} sampled masks, "
+                    f"camera samples={sampled_camera_indices.tolist()[:5]}...)"
+                )
 
         # Process each method
         for method in methods:
@@ -516,7 +834,18 @@ def main():
 
             # Calculate IQA metrics (PSNR, SSIM, LPIPS)
             print("Calculating IQA metrics...")
-            iqa_metrics = evaluate_scene_method_integrated(gt_images_for_iqa, method_frames_for_iqa, iqa_calc, scene_name, method)
+            roi_debug_dir = Path(args.roi_debug_dir) if args.roi_debug_dir else None
+            iqa_metrics = evaluate_scene_method_integrated(
+                gt_images_for_iqa,
+                method_frames_for_iqa,
+                iqa_calc,
+                scene_name,
+                method,
+                roi_masks=scene_roi_masks,
+                roi_min_pixels=args.roi_min_pixels,
+                roi_debug_dir=roi_debug_dir,
+                roi_visualize_count=args.roi_visualize_count,
+            )
 
             # Calculate CLIP-FID and CMMD
             print("Calculating CLIP-FID and CMMD...")
@@ -535,15 +864,23 @@ def main():
                 "psnr_std": iqa_metrics['psnr_std'],
                 "ssim_std": iqa_metrics['ssim_std'],
                 "lpips_std": iqa_metrics['lpips_std'],
+                "roi_psnr": iqa_metrics['roi_psnr'],
+                "roi_ssim": iqa_metrics['roi_ssim'],
+                "roi_lpips": iqa_metrics['roi_lpips'],
+                "roi_psnr_std": iqa_metrics['roi_psnr_std'],
+                "roi_ssim_std": iqa_metrics['roi_ssim_std'],
+                "roi_lpips_std": iqa_metrics['roi_lpips_std'],
                 "clip_fid": clip_fid_score,
                 "cmmd": cmmd_score,
-                "num_frames_evaluated": iqa_metrics['num_frames']
+                "num_frames_evaluated": iqa_metrics['num_frames'],
+                "roi_valid_frames": iqa_metrics['roi_valid_frames'],
+                "roi_coverage_mean": iqa_metrics['roi_coverage_mean'],
             }
 
             results.append(result)
 
             print(f"Results for {method}:")
-            for metric in ['psnr', 'ssim', 'lpips', 'clip_fid', 'cmmd']:
+            for metric in ['psnr', 'ssim', 'lpips', 'roi_psnr', 'roi_ssim', 'roi_lpips', 'clip_fid', 'cmmd']:
                 value = result[metric]
                 if value is not None:
                     print(f"  {metric.upper()}: {value:.4f}")
@@ -557,7 +894,31 @@ def main():
 
     # Save results to a CSV file
     if results:
-        fieldnames = ["scene", "method", "psnr", "ssim", "lpips", "psnr_std", "ssim_std", "lpips_std", "clip_fid", "cmmd", "num_frames_evaluated"]
+        attach_balanced_scores(results)
+        fieldnames = [
+            "scene",
+            "method",
+            "psnr",
+            "ssim",
+            "lpips",
+            "psnr_std",
+            "ssim_std",
+            "lpips_std",
+            "roi_psnr",
+            "roi_ssim",
+            "roi_lpips",
+            "roi_psnr_std",
+            "roi_ssim_std",
+            "roi_lpips_std",
+            "clip_fid",
+            "cmmd",
+            "num_frames_evaluated",
+            "roi_valid_frames",
+            "roi_coverage_mean",
+            "global_score",
+            "roi_score",
+            "brg_score",
+        ]
 
         with open(args.output_file, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -572,7 +933,7 @@ def main():
             method_results = [r for r in results if r["method"] == method]
             if method_results:
                 print(f"\n{method}:")
-                for metric in ['psnr', 'ssim', 'lpips', 'clip_fid', 'cmmd']:
+                for metric in ['psnr', 'ssim', 'lpips', 'roi_psnr', 'roi_ssim', 'roi_lpips', 'clip_fid', 'cmmd', 'global_score', 'roi_score', 'brg_score']:
                     values = [r[metric] for r in method_results if r[metric] is not None]
                     if values:
                         avg_val = np.mean(values)

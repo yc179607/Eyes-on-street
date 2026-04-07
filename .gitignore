@@ -1,15 +1,27 @@
 *.zip
 *.csv
 
-data/datasets_JAX/*
-data/datasets_NYC/*
-results_eval/data_eval_JAX/*
-results_eval/data_eval_NYC/*
+data/datasets_JAX
+data/datasets_NYC
+results_eval/data_eval_JAX
+results_eval/data_eval_NYC
+data/Mar88/
+data/Port Authority Bus Terminal/
 
 outputs
 temp_frames*
 fused
 depth_tmp
+output22/
+temp_eval_data/
+roi_debug_Adam_eval_200/
+roi_debug_Adam_eval_200_compare/
+models/
+.codex
+log.txt
+groundingdino_swint_ogc.pth
+sam_vit_h_4b8939.pth
+GroundingDINO/
 
 diff_rasterization/diff_rast.egg-info
 diff_rasterization/dist
@@ -233,5 +245,3 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-
-

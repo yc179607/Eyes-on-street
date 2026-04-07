@@ -22,6 +22,27 @@ from PIL import Image
 
 WARNED = False
 
+def _resize_single_channel_map(array_like, resolution, mode):
+    tensor = torch.as_tensor(array_like, dtype=torch.float32)
+    if tensor.ndim == 2:
+        tensor = tensor.unsqueeze(0).unsqueeze(0)
+    elif tensor.ndim == 3 and tensor.shape[0] == 1:
+        tensor = tensor.unsqueeze(0)
+    else:
+        raise ValueError(f"Expected a single-channel map with shape [H, W] or [1, H, W], got {tuple(tensor.shape)}")
+
+    if tensor.shape[-2:] != (resolution[1], resolution[0]):
+        interpolate_kwargs = {}
+        if mode != "nearest":
+            interpolate_kwargs["align_corners"] = False
+        tensor = torch.nn.functional.interpolate(
+            tensor,
+            size=(resolution[1], resolution[0]),
+            mode=mode,
+            **interpolate_kwargs,
+        )
+    return tensor.squeeze(0)
+
 def loadCam(args, id, cam_info, resolution_scale, is_testing=False, optimizing=False):
     if not is_testing:
         orig_w, orig_h = cam_info.image.size
@@ -48,9 +69,10 @@ def loadCam(args, id, cam_info, resolution_scale, is_testing=False, optimizing=F
         resized_image_rgb = PILtoTorch(cam_info.image, resolution)
         depth = mask = None
         if cam_info.depth is not None:
-            depth = torch.tensor(cam_info.depth).unsqueeze(0)
+            depth = _resize_single_channel_map(cam_info.depth, resolution, mode="bilinear")
         if cam_info.mask is not None:
-            mask = torch.tensor(cam_info.mask).unsqueeze(0)
+            mask = _resize_single_channel_map(cam_info.mask, resolution, mode="nearest")
+            mask = (mask > 0.5).to(torch.float32)
 
         gt_image = resized_image_rgb[:3, ...]
         loaded_mask = None
@@ -174,27 +196,33 @@ def gen_idu_orbit_camera(
         width: int=512,
         fov: float=60.0,
         use_new_id: bool=True,
-        num_train_cams: int=None
+        num_train_cams: int=None,
+        azimuth_span_deg: float=360.0,
+        azimuth_start_deg: float=0.0,
+        theta_jitter_deg: float=0.0
     ) -> List[CameraInfo]:
     # Convert target to numpy array
-    target = np.array(target)
-    # random phi offset
-    theta_offset = random.uniform(-np.pi/4, np.pi/4)
-    theta_offset = 0  # TODO: disable random offset for now
-        
+    target = np.array(target, dtype=np.float64)
+
     # Calculate up vector
-    up = np.array([0, 0, 1])
+    up = np.array([0, 0, 1], dtype=np.float64)
+    phi = np.pi * elevation / 180.0
+    azimuth_span = np.deg2rad(float(azimuth_span_deg))
+    azimuth_start = np.deg2rad(float(azimuth_start_deg))
+    theta_jitter = np.deg2rad(float(theta_jitter_deg))
+    denom = max(num_cams, 1)
     
     # Generate camera-to-world matrices
     c2ws = []
     uids = []
     for i in range(num_cams):
-        theta = 2 * np.pi * i / num_cams + theta_offset
-        phi = np.pi * elevation / 180
+        theta = azimuth_start + azimuth_span * i / denom
+        if theta_jitter > 0:
+            theta += random.uniform(-theta_jitter, theta_jitter)
         eye = target + np.array([
             radius * np.cos(theta) * np.cos(phi),
             radius * np.sin(theta) * np.cos(phi),
-            radius * np.sin(phi)    
+            radius * np.sin(phi)
         ])
         c2w = look_at_to_c2w(eye, target, up)
         uid = 1000 + i if use_new_id else random.randint(0, num_train_cams-1)

@@ -39,14 +39,16 @@ class Camera(nn.Module):
             self.data_device = torch.device("cuda")
 
         self.original_image = image.clamp(0.0, 1.0).to(self.data_device)
+        image_height = self.original_image.shape[1]
+        image_width = self.original_image.shape[2]
         if depth is not None:
             self.original_depth = depth.to(self.data_device)
         else:
-            self.original_depth = torch.zeros((1, 1, 1), device=self.data_device)
+            self.original_depth = torch.zeros((1, image_height, image_width), device=self.data_device)
         if mask is not None:
             self.original_mask = mask.to(self.data_device)
         else:
-            self.original_mask = torch.ones((1, 1, 1), device=self.data_device)
+            self.original_mask = torch.ones((1, image_height, image_width), device=self.data_device)
         self.image_width = self.original_image.shape[2]
         self.image_height = self.original_image.shape[1]
 
@@ -90,4 +92,3 @@ class MiniCam:
         self.full_proj_transform = full_proj_transform
         view_inv = torch.inverse(self.world_view_transform)
         self.camera_center = view_inv[3][:3]
-

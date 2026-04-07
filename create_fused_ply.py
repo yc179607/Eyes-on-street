@@ -4,7 +4,11 @@ from utils.general_utils import safe_state
 from argparse import ArgumentParser
 from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import GaussianModel
-
+# python create_fused_ply.py \
+#     -m ./outputs/Mar88_stage2_pure_v2\
+#     --output_ply ./fused/Mar88_stage2_pure_v2.ply \
+#     --iteration 36000 \
+#     --load_from_checkpoints
 if __name__ == "__main__":
     # Set up command line argument parser
     parser = ArgumentParser(description="Testing script parameters")
@@ -24,7 +28,8 @@ if __name__ == "__main__":
     if args.load_from_checkpoints:
         checkpoint_path = os.path.join(dataset.model_path, f"chkpnt{args.iteration}.pth")
         print(f"Loading model from checkpoint {checkpoint_path}")
-        (model_params, first_iter) = torch.load(checkpoint_path)
+        (model_params, first_iter) = torch.load(checkpoint_path, weights_only=False)
+
         gaussians.load_from_checkpoints(model_params)
     gaussians.load_ply(os.path.join(dataset.model_path, "point_cloud", f"iteration_{args.iteration}", "point_cloud.ply"))
     gaussians.save_fused_ply(args.output_ply, args.load_from_checkpoints)

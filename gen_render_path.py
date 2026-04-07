@@ -3,6 +3,61 @@
 # Usage example:
 # python gen_render_path.py --fov 20 --target 0,0,0 --elevation 80 --radius 200 --num_frame 240 --fps 24 --height 512 --width 512 --output_folder camera_path
 
+
+# python gen_render_path.py \
+#   --fov 60 \
+#   --target 0,0,0 \
+#   --elevation 35 \
+#   --radius 110 \
+#   --num_frame 240 \
+#   --fps 24 \
+#   --height 1024 \
+#   --width 1024 \
+#   --output_folder ./camera_path/BusTerminal
+# CUDA_VISIBLE_DEVICES=1 python render_video.py \
+#   -m ./outputs/experiment_train60_fastgs5/BusTerminal_train/stage3_local_focus_orbit_nomask_lowratio\
+#   --camera_path ./camera_path/BusTerminal/r110_e35_fov60.json \
+#   --load_from_checkpoints \
+#   --iteration 58000 \
+#   --save_images
+
+
+
+# CUDA_VISIBLE_DEVICES=1 python train.py \
+#   -s /data/data_4t/Yang/Skyfall-fastGS4/data/Mar88 \
+#   -m ./outputs/Mar88_pure_road_oblique_30to20_wider_from40000 \
+#   --start_checkpoint ./outputs/Mar88_idu_fastgs3style_mask/chkpnt40000.pth \
+#   --iterative_datasets_update \
+#   --eval \
+#   --port 6212 \
+#   --kernel_size 0.1 \
+#   --resolution 1 \
+#   --sh_degree 1 \
+#   --appearance_enabled \
+#   --lambda_depth 0 \
+#   --lambda_opacity 0 \
+#   --idu_refine \
+#   --idu_use_flow_edit \
+#   --idu_model_type FLUX \
+#   --idu_curriculum_mode adaptive \
+#   --idu_adaptive_num_episodes 2 \
+#   --idu_episode_iterations 4000 \
+#   --idu_densify_until_iter 1000 \
+#   --idu_train_ratio 0.0 \
+#   --road_local_refine_enabled \
+#   --road_local_train_enabled \
+#   --road_local_train_ratio 0.5 \
+#   --road_local_use_flow_edit \
+#   --road_masked_edit_enabled \
+#   --road_follow_cameras_enabled \
+#   --road_follow_num_waypoints 48 \
+#   --road_follow_tilt_deg 8 \
+#   --road_follow_episode_heights 30,20 \
+#   --road_local_fov_deg 50 \
+#   --road_prior_use_qwen_gdino_sam \
+#   --idu_flow_edit_n_min 2 \
+#   --idu_flow_edit_n_max 5
+
 import os
 import argparse
 import json

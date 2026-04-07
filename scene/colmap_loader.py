@@ -103,6 +103,7 @@ def read_points3D_text(path):
     xyzs = np.empty((num_points, 3))
     rgbs = np.empty((num_points, 3))
     errors = np.empty((num_points, 1))
+    ids    = np.empty((num_points,), dtype=np.int32)
     count = 0
     with open(path, "r") as fid:
         while True:
@@ -112,15 +113,17 @@ def read_points3D_text(path):
             line = line.strip()
             if len(line) > 0 and line[0] != "#":
                 elems = line.split()
+                point3d_id = int(elems[0])
                 xyz = np.array(tuple(map(float, elems[1:4])))
                 rgb = np.array(tuple(map(int, elems[4:7])))
                 error = np.array(float(elems[7]))
+                ids[count] = point3d_id
                 xyzs[count] = xyz
                 rgbs[count] = rgb
                 errors[count] = error
                 count += 1
-
-    return xyzs, rgbs, errors
+    assert count == num_points, f"count {count} != num_points {num_points}"
+    return xyzs, rgbs, errors, ids
 
 def read_points3D_binary(path_to_model_file):
     """
@@ -133,25 +136,26 @@ def read_points3D_binary(path_to_model_file):
     with open(path_to_model_file, "rb") as fid:
         num_points = read_next_bytes(fid, 8, "Q")[0]
 
-        xyzs = np.empty((num_points, 3))
-        rgbs = np.empty((num_points, 3))
-        errors = np.empty((num_points, 1))
-
+        xyzs = np.empty((num_points, 3), dtype=np.float64)
+        rgbs = np.empty((num_points, 3), dtype=np.float64)
+        errors = np.empty((num_points, 1), dtype=np.float64)
+        ids = np.empty((num_points,), dtype=np.int64)
         for p_id in range(num_points):
-            binary_point_line_properties = read_next_bytes(
-                fid, num_bytes=43, format_char_sequence="QdddBBBd")
-            xyz = np.array(binary_point_line_properties[1:4])
-            rgb = np.array(binary_point_line_properties[4:7])
-            error = np.array(binary_point_line_properties[7])
+            props = read_next_bytes(fid, num_bytes=43, format_char_sequence="QdddBBBd")
+            point3d_id = int(props[0])
+            xyz = np.array(props[1:4], dtype=np.float64)
+            rgb = np.array(props[4:7], dtype=np.float64)
+            error = float(props[7])
             track_length = read_next_bytes(
                 fid, num_bytes=8, format_char_sequence="Q")[0]
             track_elems = read_next_bytes(
                 fid, num_bytes=8*track_length,
                 format_char_sequence="ii"*track_length)
+            ids[p_id] = point3d_id
             xyzs[p_id] = xyz
             rgbs[p_id] = rgb
-            errors[p_id] = error
-    return xyzs, rgbs, errors
+            errors[p_id,0] = error
+    return xyzs, rgbs, errors,ids
 
 def read_intrinsics_text(path):
     """

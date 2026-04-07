@@ -108,7 +108,7 @@ class GaussianModel:
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
-
+        self._point_ids = None
         self.appearance_enabled = appearance_enabled
 
 
@@ -142,9 +142,53 @@ class GaussianModel:
             self.denom,
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
+            self._point_ids
         )
+
+    def _unpack_checkpoint_args(self, model_args):
+        if len(model_args) == 16:
+            return model_args
+        if len(model_args) == 15:
+            (
+                active_sh_degree,
+                xyz,
+                features_dc,
+                features_rest,
+                scaling,
+                rotation,
+                opacity,
+                embeddings,
+                appearance_embeddings,
+                appearance_mlp,
+                max_radii2D,
+                xyz_gradient_accum,
+                denom,
+                opt_dict,
+                spatial_lr_scale,
+            ) = model_args
+            point_ids = torch.full((xyz.shape[0],), -1, device=xyz.device, dtype=torch.long)
+            return (
+                active_sh_degree,
+                xyz,
+                features_dc,
+                features_rest,
+                scaling,
+                rotation,
+                opacity,
+                embeddings,
+                appearance_embeddings,
+                appearance_mlp,
+                max_radii2D,
+                xyz_gradient_accum,
+                denom,
+                opt_dict,
+                spatial_lr_scale,
+                point_ids,
+            )
+        raise ValueError(f"Unsupported checkpoint format: expected 15 or 16 items, got {len(model_args)}")
     
     def restore(self, model_args, training_args, iterative_datasets_update=False):
+        model_args = self._unpack_checkpoint_args(model_args)
         (self.active_sh_degree, 
         self._xyz, 
         self._features_dc, 
@@ -159,13 +203,15 @@ class GaussianModel:
         xyz_gradient_accum, 
         denom,
         opt_dict, 
-        self.spatial_lr_scale) = model_args
+        self.spatial_lr_scale,        
+        self._point_ids) = model_args
         self.training_setup(training_args, from_scratch=False)
         self.xyz_gradient_accum = xyz_gradient_accum
         self.denom = denom
         self.optimizer.load_state_dict(opt_dict)  # load optimizer state
 
     def load_from_checkpoints(self, model_args):
+        model_args = self._unpack_checkpoint_args(model_args)
         (self.active_sh_degree, 
         self._xyz, 
         self._features_dc, 
@@ -180,7 +226,8 @@ class GaussianModel:
         xyz_gradient_accum, 
         denom,
         opt_dict, 
-        self.spatial_lr_scale) = model_args
+        self.spatial_lr_scale,
+        self._point_ids ) = model_args
         print("self._features_dc.shape", self._features_dc.shape)
         print("self._features_rest.shape", self._features_rest.shape)
         print("self._xyz.shape", self._xyz.shape)
@@ -347,6 +394,20 @@ class GaussianModel:
             embeddings.add_(torch.randn_like(embeddings) * 0.0001)
             self._embeddings.data.copy_(embeddings)
 
+        if getattr(pcd, "point_ids", None) is not None and pcd.point_ids is not None:
+            pid_np = np.ascontiguousarray(np.asarray(pcd.point_ids, dtype=np.int32))
+            pid = torch.from_numpy(pid_np).to(device="cuda", dtype=torch.long)
+        else:
+            # 没有 COLMAP id 的点
+            pid = torch.full(
+                (fused_point_cloud.shape[0],),
+                -1,
+                dtype=torch.long,
+                device="cuda"
+            )
+
+        self._point_ids = pid
+
     def training_setup(self, training_args, num_train_cameras=0, from_scratch=True):
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -418,22 +479,45 @@ class GaussianModel:
     def save_ply(self, path):
         mkdir_p(os.path.dirname(path))
 
-        xyz = self._xyz.detach().cpu().numpy()
-        normals = np.zeros_like(xyz)
-        f_dc = self._features_dc.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy()
-        f_rest = self._features_rest.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy()
-        opacities = self._opacity.detach().cpu().numpy()
-        scale = self._scaling.detach().cpu().numpy()
-        rotation = self._rotation.detach().cpu().numpy()
+        xyz = self._xyz.detach().cpu().numpy().astype(np.float32)
+        normals = np.zeros_like(xyz, dtype=np.float32)
 
-        filter_3D = self.filter_3D.detach().cpu().numpy()
+        f_dc = self._features_dc.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy().astype(np.float32)
+        f_rest = self._features_rest.detach().transpose(1, 2).flatten(start_dim=1).contiguous().cpu().numpy().astype(np.float32)
+
+        opacities = self._opacity.detach().cpu().numpy().astype(np.float32)
+        scale = self._scaling.detach().cpu().numpy().astype(np.float32)
+        rotation = self._rotation.detach().cpu().numpy().astype(np.float32)
+        filter_3D = self.filter_3D.detach().cpu().numpy().astype(np.float32)
+
         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+        if self._point_ids is not None:
+            dtype_full.append(("point_ids", "i4"))
 
         elements = np.empty(xyz.shape[0], dtype=dtype_full)
-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation, filter_3D), axis=1)
-        elements[:] = list(map(tuple, attributes))
-        el = PlyElement.describe(elements, 'vertex')
-        PlyData([el]).write(path)
+
+        # xyz / normal
+        elements["x"], elements["y"], elements["z"] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+        elements["nx"], elements["ny"], elements["nz"] = normals[:, 0], normals[:, 1], normals[:, 2]
+
+        # f_dc / f_rest
+        for i in range(f_dc.shape[1]):
+            elements[f"f_dc_{i}"] = f_dc[:, i]
+        for i in range(f_rest.shape[1]):
+            elements[f"f_rest_{i}"] = f_rest[:, i]
+
+        elements["opacity"] = opacities[:, 0] if opacities.ndim == 2 else opacities
+        for i in range(scale.shape[1]):
+            elements[f"scale_{i}"] = scale[:, i]
+        for i in range(rotation.shape[1]):
+            elements[f"rot_{i}"] = rotation[:, i]
+
+        elements["filter_3D"] = filter_3D[:, 0] if filter_3D.ndim == 2 else filter_3D
+
+        if self._point_ids is not None:
+            elements["point_ids"] = self._point_ids.detach().cpu().numpy().astype(np.int32)
+
+        PlyData([PlyElement.describe(elements, 'vertex')]).write(path)
 
     def save_fused_ply(self, path, color_mapped=False):
         mkdir_p(os.path.dirname(path))
@@ -507,7 +591,10 @@ class GaussianModel:
                         np.asarray(plydata.elements[0]["y"]),
                         np.asarray(plydata.elements[0]["z"])),  axis=1)
         opacities = np.asarray(plydata.elements[0]["opacity"])[..., np.newaxis]
-
+        if "point_ids" in plydata.elements[0].data.dtype.names:
+            self._point_ids = torch.from_numpy(np.asarray(plydata.elements[0]["point_ids"]).astype(np.int32)).cuda()
+        else:
+            self._point_ids = torch.full((xyz.shape[0],), -1, device="cuda", dtype=torch.long)
         filter_3D = np.asarray(plydata.elements[0]["filter_3D"])[..., np.newaxis]
 
         features_dc = np.zeros((xyz.shape[0], 3, 1))
@@ -599,6 +686,8 @@ class GaussianModel:
         self.xyz_gradient_accum_abs_max = self.xyz_gradient_accum_abs_max[valid_points_mask]
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
+        if self._point_ids is not None:
+            self._point_ids = self._point_ids[valid_points_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -623,7 +712,7 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_embeddings):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_embeddings, new_point_ids):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
@@ -642,7 +731,12 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
         if self.appearance_enabled:
             self._embeddings = optimizable_tensors["embeddings"]
+        if self._point_ids is None:
+            old_n = self._xyz.shape[0] - new_xyz.shape[0]
+            self._point_ids = torch.full((old_n,), -1, device="cuda", dtype=torch.long)
 
+        new_point_ids = new_point_ids.to(device="cuda", dtype=torch.long)
+        self._point_ids = torch.cat([self._point_ids, new_point_ids], dim=0)
         #TODO Maybe we don't need to reset the value, it's better to use moving average instead of reset the value
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.xyz_gradient_accum_abs = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -677,8 +771,9 @@ class GaussianModel:
             new_embeddings = self._embeddings[selected_pts_mask].repeat(N,1)
         else:
             new_embeddings = None
-
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_embeddings)
+        parent_ids = self._point_ids[selected_pts_mask]          # [K]
+        new_point_ids = parent_ids.repeat(N) 
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_embeddings, new_point_ids)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
@@ -697,12 +792,13 @@ class GaussianModel:
         new_opacities = self._opacity[selected_pts_mask]
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
+        new_point_ids = self._point_ids[selected_pts_mask]
         if self.appearance_enabled:
             new_embeddings = self._embeddings[selected_pts_mask]
         else:
             new_embeddings = None
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_embeddings)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_embeddings, new_point_ids)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         grads = self.xyz_gradient_accum / self.denom
@@ -739,6 +835,151 @@ class GaussianModel:
         self.prune_points(prune_mask)
         prune = self._xyz.shape[0]
         # torch.cuda.empty_cache()
+        return clone - before, split - clone, split - prune
+
+    def densify_and_clone_metric(self, grads, grad_threshold, grads_abs, grad_abs_threshold, scene_extent, metric_mask):
+        selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
+        selected_pts_mask_abs = torch.where(torch.norm(grads_abs, dim=-1) >= grad_abs_threshold, True, False)
+        selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_abs)
+        selected_pts_mask = torch.logical_and(
+            selected_pts_mask,
+            torch.max(self.get_scaling, dim=1).values <= self.percent_dense * scene_extent,
+        )
+        selected_pts_mask = torch.logical_and(selected_pts_mask, metric_mask)
+
+        new_xyz = self._xyz[selected_pts_mask]
+        new_features_dc = self._features_dc[selected_pts_mask]
+        new_features_rest = self._features_rest[selected_pts_mask]
+        new_opacities = self._opacity[selected_pts_mask]
+        new_scaling = self._scaling[selected_pts_mask]
+        new_rotation = self._rotation[selected_pts_mask]
+        new_point_ids = self._point_ids[selected_pts_mask]
+        if self.appearance_enabled:
+            new_embeddings = self._embeddings[selected_pts_mask]
+        else:
+            new_embeddings = None
+
+        self.densification_postfix(
+            new_xyz,
+            new_features_dc,
+            new_features_rest,
+            new_opacities,
+            new_scaling,
+            new_rotation,
+            new_embeddings,
+            new_point_ids,
+        )
+
+    def densify_and_split_metric(self, grads, grad_threshold, grads_abs, grad_abs_threshold, scene_extent, metric_mask, N=2):
+        n_init_points = self.get_xyz.shape[0]
+        padded_grad = torch.zeros((n_init_points), device='cuda')
+        padded_grad[:grads.shape[0]] = grads.squeeze()
+        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
+        padded_grad_abs = torch.zeros((n_init_points), device='cuda')
+        padded_grad_abs[:grads_abs.shape[0]] = grads_abs.squeeze()
+        selected_pts_mask_abs = torch.where(padded_grad_abs >= grad_abs_threshold, True, False)
+        selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_abs)
+        selected_pts_mask = torch.logical_and(
+            selected_pts_mask,
+            torch.max(self.get_scaling, dim=1).values > self.percent_dense * scene_extent,
+        )
+        selected_pts_mask = torch.logical_and(selected_pts_mask, metric_mask)
+
+        stds = self.get_scaling[selected_pts_mask].repeat(N, 1)
+        means = torch.zeros((stds.size(0), 3), device='cuda')
+        samples = torch.normal(mean=means, std=stds)
+        rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N, 1, 1)
+        new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N, 1) / (0.8 * N))
+        new_rotation = self._rotation[selected_pts_mask].repeat(N, 1)
+        new_features_dc = self._features_dc[selected_pts_mask].repeat(N, 1, 1)
+        new_features_rest = self._features_rest[selected_pts_mask].repeat(N, 1, 1)
+        new_opacity = self._opacity[selected_pts_mask].repeat(N, 1)
+        if self.appearance_enabled:
+            new_embeddings = self._embeddings[selected_pts_mask].repeat(N, 1)
+        else:
+            new_embeddings = None
+        parent_ids = self._point_ids[selected_pts_mask]
+        new_point_ids = parent_ids.repeat(N)
+        self.densification_postfix(
+            new_xyz,
+            new_features_dc,
+            new_features_rest,
+            new_opacity,
+            new_scaling,
+            new_rotation,
+            new_embeddings,
+            new_point_ids,
+        )
+
+        prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device='cuda', dtype=bool)))
+        self.prune_points(prune_filter)
+
+    def densify_and_prune_metric(self, max_grad, min_opacity, extent, max_screen_size, importance_score=None, metric_threshold=None):
+        if importance_score is None:
+            return self.densify_and_prune(max_grad, min_opacity, extent, max_screen_size)
+
+        grads = self.xyz_gradient_accum / self.denom
+        grads[grads.isnan()] = 0.0
+
+        grads_abs = self.xyz_gradient_accum_abs / self.denom
+        grads_abs[grads_abs.isnan()] = 0.0
+
+        if grads_abs.numel() > 0 and not torch.isinf(grads_abs).any() and not torch.isnan(grads_abs).any():
+            ratio = (torch.norm(grads, dim=-1) >= max_grad).float().mean()
+            try:
+                Q = torch.quantile(grads_abs.reshape(-1), 1 - ratio)
+            except Exception:
+                print('Warning: grads_abs tensor is empty or contains invalid values. Skipping quantile calculation.')
+                Q = 0.99
+        else:
+            print('Warning: grads_abs tensor is empty or contains invalid values. Skipping quantile calculation.')
+            Q = 0.99
+
+        score = importance_score.reshape(-1).to(device=self._xyz.device, dtype=torch.float32)
+        if score.shape[0] != self._xyz.shape[0]:
+            padded_score = torch.zeros((self._xyz.shape[0]), device=self._xyz.device, dtype=torch.float32)
+            limit = min(score.shape[0], padded_score.shape[0])
+            padded_score[:limit] = score[:limit]
+            score = padded_score
+
+        positive_mask = score > 0
+        if metric_threshold is None:
+            if positive_mask.any():
+                metric_threshold = torch.median(score[positive_mask])
+            else:
+                metric_threshold = torch.tensor(0.0, device=self._xyz.device)
+        elif not torch.is_tensor(metric_threshold):
+            metric_threshold = torch.tensor(float(metric_threshold), device=self._xyz.device)
+
+        metric_mask = score >= metric_threshold
+
+        before = self._xyz.shape[0]
+        clone_metric_mask = metric_mask
+        self.densify_and_clone_metric(grads, max_grad, grads_abs, Q, extent, clone_metric_mask)
+        clone = self._xyz.shape[0]
+
+        if clone > clone_metric_mask.shape[0]:
+            split_metric_mask = torch.cat([
+                clone_metric_mask,
+                torch.zeros(clone - clone_metric_mask.shape[0], device=self._xyz.device, dtype=torch.bool)
+            ], dim=0)
+        else:
+            split_metric_mask = clone_metric_mask[:clone]
+
+        self.densify_and_split_metric(grads, max_grad, grads_abs, Q, extent, split_metric_mask)
+        split = self._xyz.shape[0]
+
+        prune_mask = (self.get_opacity < min_opacity).squeeze()
+        if max_screen_size:
+            big_points_vs = self.max_radii2D > max_screen_size
+            big_points_ws = self.get_scaling.max(dim=1).values > 0.1 * extent
+            prune_mask = torch.logical_or(torch.logical_or(prune_mask, big_points_vs), big_points_ws)
+
+        print(f"Metric densify threshold: {float(metric_threshold):.6f}, selected: {metric_mask.sum().item()} / {metric_mask.numel()}")
+        print(f"Pruning {prune_mask.sum().item()} points out of {self._xyz.shape[0]} points")
+        self.prune_points(prune_mask)
+        prune = self._xyz.shape[0]
         return clone - before, split - clone, split - prune
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
